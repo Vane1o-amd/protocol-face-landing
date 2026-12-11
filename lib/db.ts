@@ -40,3 +40,14 @@ export async function saveLead(row: LeadRow): Promise<void> {
     throw new Error(`supabase insert failed: ${res.status}`);
   }
 }
+// Read-only ping for the keep-alive cron: one id, discarded. Never returns lead data.
+export async function pingLeads(): Promise<void> {
+  const SUPABASE_URL = process.env.SUPABASE_URL;
+  const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!SUPABASE_URL || !SERVICE_KEY) throw new Error("supabase env missing");
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/leads?select=id&limit=1`, {
+    signal: AbortSignal.timeout(8000),
+    headers: { apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}` },
+  });
+  if (!res.ok) throw new Error(`supabase read failed: ${res.status}`);
+}

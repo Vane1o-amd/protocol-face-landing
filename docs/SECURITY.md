@@ -26,3 +26,6 @@
 - Cost: reading the nonce renders every page per request instead of serving a static file.
 - `style-src` keeps `'unsafe-inline'`: React and motion write `style` attributes, which a nonce
   cannot cover. Accepted: style injection is far weaker than script injection.
+
+### Supabase keep-alive cron
+- `/api/keepalive` (daily Vercel cron, `vercel.json`) reads one lead id so the free-plan project never pauses; GET only, needs `Authorization: Bearer $CRON_SECRET` (Vercel env, set by Ivan; missing = 500), never writes or returns lead data, alerts on failure.
