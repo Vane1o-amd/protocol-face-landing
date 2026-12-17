@@ -167,6 +167,53 @@ test("rate limit: alerts once per hour, not on every hit; a limited lead stores 
   expect(net.alerts).toHaveLength(1);
 });
 
+test("concurrent duplicates of a rate-limited lead: both get 429, nothing sent or stored", async () => {
+  const net = stubNet({ db: 201, tg: [] });
+  const ip = "10.0.2.2";
+  for (let i = 0; i < 3; i++) expect((await send(lead(), ip)).status).toBe(200);
+  const key = crypto.randomUUID();
+  const both = await Promise.all([send(lead(key), ip), send(lead(key), ip)]);
+  expect(both.map((r) => r.status)).toEqual([429, 429]);
+  expect(net.leadCalls).toHaveLength(3);
+  expect(net.keys.has(key)).toBe(false);
+});
+
+test("a repeat of a lead still being sent waits for its success, though the lead reached the IP limit", async () => {
+  const net = stubNet({ db: 201, tg: [] });
+  const ip = "10.0.2.4";
+  for (let i = 0; i < 2; i++) expect((await send(lead(), ip)).status).toBe(200);
+  const key = crypto.randomUUID();
+  const first = send(lead(key), ip);
+  // Repeat once the first run has counted its lead and reached Telegram, so the repeat meets the limit.
+  await expect.poll(() => net.leadCalls.length, { timeout: 2_000, intervals: [1] }).toBe(3);
+  const repeat = send(lead(key), ip);
+  expect(await Promise.all([first, repeat])).toEqual([
+    { status: 200, body: { ok: true } },
+    { status: 200, body: { ok: true } },
+  ]);
+  expect(net.leadCalls).toHaveLength(3);
+});
+
+test("over the lead limit with the key store down: 429, nothing sent", async () => {
+  const ip = "10.0.2.5";
+  stubNet({ db: 201, tg: [] });
+  for (let i = 0; i < 3; i++) expect((await send(lead(), ip)).status).toBe(200);
+  const net = stubNet({ db: 201, tg: [], keysDown: { status: 503 } });
+  expect((await send(lead(), ip)).status).toBe(429);
+  expect(net.leadCalls).toHaveLength(0);
+});
+
+test("a repeat of a sent lead still gets success after the IP reached the lead limit", async () => {
+  const net = stubNet({ db: 201, tg: [] });
+  const ip = "10.0.2.3";
+  const key = crypto.randomUUID();
+  expect((await send(lead(key), ip)).status).toBe(200);
+  for (let i = 0; i < 2; i++) expect((await send(lead(), ip)).status).toBe(200);
+  expect((await send(lead(), ip)).status).toBe(429);
+  expect(await send(lead(key), ip)).toEqual({ status: 200, body: { ok: true } });
+  expect(net.leadCalls).toHaveLength(3);
+});
+
 test("alert vars missing: log only, the visitor still gets success", async () => {
   delete process.env.TELEGRAM_ALERT_BOT_TOKEN;
   try {

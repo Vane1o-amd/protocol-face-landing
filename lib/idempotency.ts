@@ -14,12 +14,14 @@ const STALE_MS = 5 * 60 * 1000;
 const POLL_MS = 250;
 const WAIT_MS = 20_000;
 
-const SENT: Outcome = { status: 200, body: { ok: true } };
+export const SENT: Outcome = { status: 200, body: { ok: true } };
 const FAILED: Outcome = { status: 502, body: { ok: false, error: "Delivery failed. Try later." } };
 const BUSY: Outcome = { status: 409, body: { ok: false, error: "Still sending. Try again in a few minutes." } };
 
 // `key` is z.uuid()-validated by the caller, so it is safe in a PostgREST filter.
 const row = (key: string) => `lead_keys?key=eq.${key}`;
+const readKey = async (key: string) =>
+  (await (await supabase(`${row(key)}&select=done`)).json()) as { done: boolean }[];
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Best effort: a failed sweep only delays cleanup (the next submit sweeps again) and must not
@@ -54,7 +56,7 @@ async function firstRunOutcome(key: string): Promise<Outcome> {
   const until = Date.now() + WAIT_MS;
   while (true) {
     try {
-      const rows = (await (await supabase(`${row(key)}&select=done`)).json()) as { done: boolean }[];
+      const rows = await readKey(key);
       if (rows.length === 0) return FAILED; // that run failed and freed the key
       if (rows[0].done) return SENT;
     } catch (err) {
@@ -63,6 +65,18 @@ async function firstRunOutcome(key: string): Promise<Outcome> {
     if (Date.now() >= until) return BUSY;
     await sleep(POLL_MS);
   }
+}
+
+// The answer to a repeat of `key` without running a send: the first run's answer (waiting while it
+// runs), or null when no run holds the key or the store cannot be read.
+export async function replay(key: string): Promise<Outcome | null> {
+  try {
+    if ((await readKey(key)).length === 0) return null;
+  } catch (err) {
+    console.error("[idempotency] replay read failed", err);
+    return null;
+  }
+  return firstRunOutcome(key);
 }
 
 // Returns undefined after a failure, which it logs and alerts (no lead data, at most hourly per
