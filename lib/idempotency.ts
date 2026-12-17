@@ -9,7 +9,7 @@ import { alert, failReason } from "./alert";
 export type Outcome = { status: number; body: { ok: boolean; error?: string } };
 
 const TTL_MS = 24 * 60 * 60 * 1000;
-// An unfinished row older than any run (app/api/lead/route.ts maxDuration 60 s) is from a crashed run.
+// An unfinished row older than any run (app/api/lead/route.ts maxDuration 120 s) is from a crashed run.
 const STALE_MS = 5 * 60 * 1000;
 const POLL_MS = 250;
 const WAIT_MS = 20_000;

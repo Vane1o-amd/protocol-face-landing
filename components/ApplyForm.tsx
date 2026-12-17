@@ -93,7 +93,8 @@ export default function ApplyForm() {
     const marketing = consentGranted();
     const { fbclid, fbclidAt } = readFbclid();
     const fbp = readFbp();
-    const ids = requestIds(lastRequest.current, { name, contact, consent, marketing, fbclid, fbclidAt, fbp });
+    // Only the lead itself decides "same request": a banner answer between tries must not resend it.
+    const ids = requestIds(lastRequest.current, { name, contact, consent });
     if (!ids) {
       setStatus("error");
       setMessage("Браузер устарел: обнови его или напиши на roman.derkach.business@gmail.com.");

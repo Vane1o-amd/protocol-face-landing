@@ -275,12 +275,13 @@ test("concurrent duplicates of a failing lead: one send, one alert, both get the
 });
 
 test("a key-store read error while a duplicate waits never sends a second lead", async () => {
+  test.setTimeout(60_000); // the duplicate waits out its full 20 s
   const net = stubNet({ db: 201, tg: [], keysDown: { status: 503, method: "GET" } });
   const key = crypto.randomUUID();
   const both = await Promise.all([send(lead(key)), send(lead(key))]);
   expect(net.leadCalls).toHaveLength(1);
   expect(net.dbInserts).toBe(1);
-  expect(both.map((r) => r.status)).toContain(200);
+  expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
 });
 
 test("a failed expiry sweep does not skip the duplicate check", async () => {

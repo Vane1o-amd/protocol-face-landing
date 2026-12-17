@@ -3,7 +3,7 @@ import { expect, test, type Page, type Route } from "@playwright/test";
 // Form idempotency on the client (security-doctrine G1). The test answers /api/lead itself:
 // no real lead is sent; each answer is [status, body] in order.
 type Answer = [number, Record<string, unknown>] | "network down";
-type Sent = { idempotencyKey?: string; eventId?: string; name?: string };
+type Sent = { idempotencyKey?: string; eventId?: string; fbp?: string };
 
 async function openForm(page: Page, answers: Answer[], banner: "btn-decline" | "btn-allow" = "btn-decline") {
   const sent: Sent[] = [];
@@ -71,4 +71,27 @@ test("lost answer (network down), then a retry: the same key, so the server answ
   await page.waitForURL("**/success");
   expect(sent).toHaveLength(2);
   expect(sent[1].idempotencyKey).toBe(sent[0].idempotencyKey);
+});
+
+test("tracking data changing between a lost answer and the retry keeps the key", async ({ page }) => {
+  const { sent, button, status } = await openForm(page, ["network down"], "btn-allow");
+  await button.click();
+  await expect(status).toHaveText("Сеть недоступна. Попробуй позже.");
+  await page.evaluate(() => (document.cookie = "_fbp=fb.1.1.changed; path=/"));
+  await button.click();
+  await page.waitForURL("**/success");
+  expect(sent[1].fbp).toBe("fb.1.1.changed");
+  expect(sent[1].fbp).not.toBe(sent[0].fbp);
+  expect(sent[1].idempotencyKey).toBe(sent[0].idempotencyKey);
+  expect(sent[1].eventId).toBe(sent[0].eventId);
+});
+
+test("a browser without crypto.randomUUID gets a clear message and sends nothing", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(Crypto.prototype, "randomUUID", { value: undefined });
+  });
+  const { sent, button, status } = await openForm(page, []);
+  await button.click();
+  await expect(status).toHaveText("Браузер устарел: обнови его или напиши на roman.derkach.business@gmail.com.");
+  expect(sent).toHaveLength(0);
 });
