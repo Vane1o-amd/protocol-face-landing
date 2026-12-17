@@ -27,5 +27,18 @@
 - `style-src` keeps `'unsafe-inline'`: React and motion write `style` attributes, which a nonce
   cannot cover. Accepted: style injection is far weaker than script injection.
 
+### Form idempotency (lib/idempotency.ts)
+- The form sends a UUID key made once per form view (new when name, contact or consent change, or
+  after a success); `/api/lead` answers a repeat of a key with the first answer instead of a second lead.
+  Missing or malformed key = 400 `"key"` (the form asks to reload).
+- Keys live in Supabase `lead_keys` (`supabase/schema.sql`): key, created_at and a done flag, no
+  personal data, RLS on with no policies. A sent lead's key is replayed for 24 h, then deleted by
+  the next submit's sweep; a failed run deletes its row, so a retry sends again.
+- A concurrent duplicate never sends: it gets the first run's answer (200, or 502 if that run
+  failed), or 409 if the first run is still going after 20 s. A run that crashed mid-send blocks
+  its key for 5 min (`maxDuration` 120 s in the route).
+- Fails open: if `lead_keys` is unreachable or missing, the lead is still sent and Ivan gets
+  `menface: duplicate check failed (…), lead sent without it` (hourly per instance).
+
 ### Supabase keep-alive cron
 - `/api/keepalive` (daily Vercel cron, `vercel.json`) reads one lead id so the free-plan project never pauses; GET only, needs `Authorization: Bearer $CRON_SECRET` (Vercel env, set by Ivan; missing = 500), never writes or returns lead data, alerts on failure.

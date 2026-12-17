@@ -11,6 +11,26 @@ import { CTA_TURNAROUND } from "@/components/cta-strings";
 type FieldErrors = Record<string, string>;
 type Issues = { field?: string; message: string }[];
 
+// Server errors are English API text; the visitor gets Russian copy.
+function sendErrorText(status: number, error: string | undefined): string {
+  if (status === 429) return "Слишком много заявок. Попробуй позже.";
+  if (status === 409) return "Заявка ещё отправляется. Попробуй ещё раз через несколько минут.";
+  if (status === 400 && error === "key") return "Форма устарела. Обнови страницу и отправь заявку ещё раз.";
+  return "Ошибка отправки. Попробуй позже.";
+}
+
+type RequestIds = { text: string; key: string; eventId: string };
+
+// Idempotency key and Meta eventId, made once per form view: a retry of the same request reuses
+// the last ones, so the server answers it instead of sending a second lead; a changed request
+// gets new ones. Null when the browser has no randomUUID (Safari before 15.4).
+function requestIds(last: RequestIds | null, request: Record<string, unknown>): RequestIds | null {
+  const text = JSON.stringify(request);
+  if (last?.text === text) return last;
+  if (typeof crypto.randomUUID !== "function") return null;
+  return { text, key: crypto.randomUUID(), eventId: crypto.randomUUID() };
+}
+
 export default function ApplyForm() {
   const nameId = useId();
   const contactId = useId();
@@ -24,6 +44,7 @@ export default function ApplyForm() {
   const nameRef = useRef<HTMLInputElement>(null);
   const contactRef = useRef<HTMLInputElement>(null);
   const consentRef = useRef<HTMLInputElement>(null);
+  const lastRequest = useRef<RequestIds | null>(null);
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -70,27 +91,31 @@ export default function ApplyForm() {
 
     // eventId is what lets the server send the lead to Meta (CAPI): only after a marketing yes on the banner.
     const marketing = consentGranted();
-    const eventId = marketing ? crypto.randomUUID() : undefined;
     const { fbclid, fbclidAt } = readFbclid();
     const fbp = readFbp();
+    // Only the lead itself decides "same request": a banner answer between tries must not resend it.
+    const ids = requestIds(lastRequest.current, { name, contact, consent });
+    if (!ids) {
+      setStatus("error");
+      setMessage("Браузер устарел: обнови его или напиши на roman.derkach.business@gmail.com.");
+      return;
+    }
+    lastRequest.current = ids;
+    const idempotencyKey = ids.key;
+    const eventId = marketing ? ids.eventId : undefined;
 
     try {
       const res = await fetch("/api/lead", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, contact, consent, eventId, fbclid, fbclidAt, fbp }),
+        body: JSON.stringify({ idempotencyKey, name, contact, consent, eventId, fbclid, fbclidAt, fbp }),
       });
 
-      const body = res.ok ? ((await res.json()) as { ok?: boolean }) : null;
+      const body = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
 
-      if (!body?.ok) {
-        // Server errors are English API text; the visitor gets Russian copy.
+      if (!res.ok || !body?.ok) {
         setStatus("error");
-        setMessage(
-          res.status === 429
-            ? "Слишком много заявок. Попробуй позже."
-            : "Ошибка отправки. Попробуй позже.",
-        );
+        setMessage(sendErrorText(res.status, body?.error));
         return;
       }
 
@@ -98,6 +123,7 @@ export default function ApplyForm() {
         trackLead(eventId);
       }
 
+      lastRequest.current = null;
       form.reset();
       router.push("/success");
     } catch {
