@@ -9,6 +9,8 @@ import { alert } from "../lib/alert";
 test.describe.configure({ mode: "serial" });
 
 const DB = "https://db.test";
+const LEADS = `${DB}/rest/v1/leads`;
+const KEYS = `${DB}/rest/v1/lead_keys`;
 const LEAD_BOT_ID = "unit-lead";
 const ALERT_BOT_ID = "unit-alert";
 const LEAD_BOT = `https://api.telegram.org/bot${LEAD_BOT_ID}/`;
@@ -26,42 +28,85 @@ const ENV: [string, string][] = [
 ];
 for (const [name, value] of ENV) process.env[name] = value;
 
-let ipSeq = 0;
+const realFetch = globalThis.fetch;
+const realError = console.error;
+test.afterEach(() => {
+  globalThis.fetch = realFetch;
+  console.error = realError;
+});
 
-// `tg` lists the lead bot's status per attempt; alerts always get 200.
-async function postLead(status: { db: number; tg: number[] }, ip = `10.0.1.${++ipSeq}`) {
-  const tg = [...status.tg];
-  const leadCalls: string[] = [];
-  const alerts: string[] = [];
-  const errors: string[] = [];
-  const realFetch = globalThis.fetch;
-  const realError = console.error;
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+const noContent = () => new Response(null, { status: 204 });
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// `tg` lists the lead bot's status per attempt; alerts always get 200. `keysDown` fails the
+// lead_keys table (all calls, or one HTTP method); otherwise it is a fake PostgREST table.
+type Net = { db: number; tg: number[]; keysDown?: { status: number; method?: string } };
+
+function stubNet({ db, tg, keysDown }: Net) {
+  const tgQueue = [...tg];
+  const net = {
+    leadCalls: [] as string[],
+    dbInserts: 0,
+    keyCalls: 0,
+    keyInserts: [] as unknown[],
+    keys: new Map<string, { done: boolean }>(),
+    alerts: [] as string[],
+    errors: [] as string[],
+  };
+  const keyStore = (url: string, method: string, body: string): Response => {
+    net.keyCalls++;
+    if (keysDown && (!keysDown.method || keysDown.method === method)) return json({}, keysDown.status);
+    const key = new URL(url).searchParams.get("key")?.replace(/^eq\./, "");
+    if (method === "POST") {
+      const row = JSON.parse(body) as { key: string };
+      net.keyInserts.push(row);
+      if (net.keys.has(row.key)) return json([], 201); // resolution=ignore-duplicates
+      net.keys.set(row.key, { done: false });
+      return json([row], 201);
+    }
+    if (method === "GET") {
+      const row = key ? net.keys.get(key) : undefined;
+      return json(row ? [{ done: row.done }] : []);
+    }
+    if (method === "PATCH" && key) net.keys.set(key, JSON.parse(body) as { done: boolean });
+    if (method === "DELETE" && key) net.keys.delete(key); // without a key: the expiry sweep
+    return noContent();
+  };
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.startsWith(ALERT_BOT)) {
-      alerts.push(JSON.parse(String(init?.body)).text);
-      return new Response("{}", { status: 200 });
+      net.alerts.push(JSON.parse(String(init?.body)).text);
+      return json({});
     }
     if (url.startsWith(LEAD_BOT)) {
-      leadCalls.push(url);
-      return new Response("{}", { status: tg.shift() ?? 200 });
+      net.leadCalls.push(url);
+      await sleep(20); // a real send takes time: lets a concurrent duplicate arrive mid-run
+      return json({}, tgQueue.shift() ?? 200);
     }
-    return new Response("{}", { status: url.startsWith(DB) ? status.db : 200 });
+    if (url.startsWith(KEYS)) return keyStore(url, init?.method ?? "GET", String(init?.body));
+    if (url.startsWith(LEADS)) {
+      net.dbInserts++;
+      return new Response(null, { status: db });
+    }
+    return json({});
   }) as typeof fetch;
-  console.error = (msg: string) => errors.push(msg);
-  try {
-    const res = await POST(
-      new NextRequest("https://www.menface.pro/api/lead", {
-        method: "POST",
-        headers: { origin: "https://www.menface.pro", "x-vercel-forwarded-for": ip },
-        body: JSON.stringify(LEAD),
-      }),
-    );
-    return { status: res.status, leadCalls, alerts, errors };
-  } finally {
-    globalThis.fetch = realFetch;
-    console.error = realError;
-  }
+  console.error = (msg: string) => net.errors.push(msg);
+  return net;
+}
+
+let ipSeq = 0;
+const lead = (key: string = crypto.randomUUID()) => ({ ...LEAD, idempotencyKey: key });
+
+async function send(body: Record<string, unknown>, ip = `10.0.1.${++ipSeq}`) {
+  const res = await POST(
+    new NextRequest("https://www.menface.pro/api/lead", {
+      method: "POST",
+      headers: { origin: "https://www.menface.pro", "x-vercel-forwarded-for": ip },
+      body: JSON.stringify(body),
+    }),
+  );
+  return { status: res.status, body: await res.json() };
 }
 
 const noLeadData = (alerts: string[]) => {
@@ -72,56 +117,64 @@ const noLeadData = (alerts: string[]) => {
 };
 
 test("Telegram fails twice: lead saved, one retry, one alert without lead data", async () => {
-  const r = await postLead({ db: 201, tg: [500, 500] });
+  const net = stubNet({ db: 201, tg: [500, 500] });
+  const r = await send(lead());
   expect(r.status).toBe(200);
-  expect(r.leadCalls).toHaveLength(2);
-  expect(r.alerts).toEqual(["menface: lead saved, Telegram notify failed (500)"]);
-  noLeadData(r.alerts);
+  expect(net.leadCalls).toHaveLength(2);
+  expect(net.alerts).toEqual(["menface: lead saved, Telegram notify failed (500)"]);
+  noLeadData(net.alerts);
 });
 
 test("Telegram fails once: the retry delivers, no alert", async () => {
-  const r = await postLead({ db: 201, tg: [500, 200] });
+  const net = stubNet({ db: 201, tg: [500, 200] });
+  const r = await send(lead());
   expect(r.status).toBe(200);
-  expect(r.leadCalls).toHaveLength(2);
-  expect(r.alerts).toEqual([]);
+  expect(net.leadCalls).toHaveLength(2);
+  expect(net.alerts).toEqual([]);
 });
 
 test("database fails, Telegram works: alert says the lead is not in the database", async () => {
-  const r = await postLead({ db: 500, tg: [200] });
+  const net = stubNet({ db: 500, tg: [200] });
+  const r = await send(lead());
   expect(r.status).toBe(200);
-  expect(r.alerts).toEqual(["menface: lead NOT saved in database (500), Telegram notify sent"]);
+  expect(net.alerts).toEqual(["menface: lead NOT saved in database (500), Telegram notify sent"]);
 });
 
 test("both fail: 502, both logged, one 'lead LOST' alert", async () => {
-  const r = await postLead({ db: 500, tg: [500, 500] });
+  const net = stubNet({ db: 500, tg: [500, 500] });
+  const r = await send(lead());
   expect(r.status).toBe(502);
-  expect(r.errors).toEqual([
+  expect(net.errors).toEqual([
     "[/api/lead] supabase save failed",
     "[/api/lead] telegram send failed (attempt 1)",
     "[/api/lead] telegram send failed (attempt 2)",
   ]);
-  expect(r.alerts).toEqual(["menface: lead LOST, database (500) and Telegram (500) failed"]);
-  noLeadData(r.alerts);
+  expect(net.alerts).toEqual(["menface: lead LOST, database (500) and Telegram (500) failed"]);
+  noLeadData(net.alerts);
 });
 
-test("rate limit: alerts once per hour, not on every hit", async () => {
+test("rate limit: alerts once per hour, not on every hit; a limited lead stores no key", async () => {
+  const net = stubNet({ db: 201, tg: [] });
   const ip = "10.0.2.1";
-  for (let i = 0; i < 3; i++) expect((await postLead({ db: 201, tg: [200] }, ip)).status).toBe(200);
-  const first = await postLead({ db: 201, tg: [200] }, ip);
+  for (let i = 0; i < 3; i++) expect((await send(lead(), ip)).status).toBe(200);
+  const limitedKey = crypto.randomUUID();
+  const first = await send(lead(limitedKey), ip);
   expect(first.status).toBe(429);
-  expect(first.alerts).toEqual(["menface: rate limit hit on /api/lead (leads)"]);
-  const second = await postLead({ db: 201, tg: [200] }, ip);
+  expect(net.alerts).toEqual(["menface: rate limit hit on /api/lead (leads)"]);
+  expect(net.keys.has(limitedKey)).toBe(false);
+  const second = await send(lead(), ip);
   expect(second.status).toBe(429);
-  expect(second.alerts).toEqual([]);
+  expect(net.alerts).toHaveLength(1);
 });
 
 test("alert vars missing: log only, the visitor still gets success", async () => {
   delete process.env.TELEGRAM_ALERT_BOT_TOKEN;
   try {
-    const r = await postLead({ db: 201, tg: [500, 500] });
+    const net = stubNet({ db: 201, tg: [500, 500] });
+    const r = await send(lead());
     expect(r.status).toBe(200);
-    expect(r.alerts).toEqual([]);
-    expect(r.errors).toContain("[alert] TELEGRAM_ALERT_* not set:");
+    expect(net.alerts).toEqual([]);
+    expect(net.errors).toContain("[alert] TELEGRAM_ALERT_* not set:");
   } finally {
     process.env.TELEGRAM_ALERT_BOT_TOKEN = ALERT_BOT_ID;
   }
@@ -141,15 +194,100 @@ test("IP hash: the salt is required in production only", () => {
 
 test("every alert starts with 'menface:' (the bot also alerts for other sites)", async () => {
   const sent: string[] = [];
-  const realFetch = globalThis.fetch;
   globalThis.fetch = (async (_: RequestInfo | URL, init?: RequestInit) => {
     sent.push(JSON.parse(String(init?.body)).text);
-    return new Response("{}", { status: 200 });
+    return json({});
   }) as typeof fetch;
-  try {
-    await alert("any text");
-  } finally {
-    globalThis.fetch = realFetch;
-  }
+  await alert("any text");
   expect(sent).toEqual(["menface: any text"]);
+});
+
+// Form idempotency (security-doctrine G1): one key per form view = one lead.
+
+test("no or bad idempotency key: 400 'key', nothing sent or stored", async () => {
+  const net = stubNet({ db: 201, tg: [] });
+  for (const key of [undefined, "", "not-a-uuid", "../x", 42]) {
+    const r = await send({ ...LEAD, idempotencyKey: key });
+    expect(r.status).toBe(400);
+    expect(r.body).toEqual({ ok: false, error: "key" });
+  }
+  expect(net.leadCalls).toEqual([]);
+  expect(net.dbInserts).toBe(0);
+  expect(net.keyCalls).toBe(0);
+});
+
+test("repeat with the same key: one lead, one Telegram message, the first answer replayed", async () => {
+  const net = stubNet({ db: 201, tg: [] });
+  const key = crypto.randomUUID();
+  const first = await send(lead(key));
+  const repeat = await send(lead(key));
+  expect(first).toEqual({ status: 200, body: { ok: true } });
+  expect(repeat).toEqual(first);
+  expect(net.dbInserts).toBe(1);
+  expect(net.leadCalls).toHaveLength(1);
+  expect(net.alerts).toEqual([]);
+});
+
+test("the stored record holds the key and a done flag only, no personal data", async () => {
+  const net = stubNet({ db: 201, tg: [] });
+  const key = crypto.randomUUID();
+  await send(lead(key));
+  expect(net.keyInserts).toEqual([{ key }]);
+  expect(net.keys.get(key)).toEqual({ done: true });
+});
+
+test("concurrent duplicates share one send", async () => {
+  const net = stubNet({ db: 201, tg: [] });
+  const key = crypto.randomUUID();
+  const both = await Promise.all([send(lead(key)), send(lead(key))]);
+  expect(both).toEqual([
+    { status: 200, body: { ok: true } },
+    { status: 200, body: { ok: true } },
+  ]);
+  expect(net.dbInserts).toBe(1);
+  expect(net.leadCalls).toHaveLength(1);
+});
+
+test("replays do not count against the lead limit", async () => {
+  const net = stubNet({ db: 201, tg: [] });
+  const key = crypto.randomUUID();
+  for (let i = 0; i < 5; i++) expect((await send(lead(key), "10.0.3.1")).status).toBe(200);
+  expect(net.leadCalls).toHaveLength(1);
+});
+
+test("a failed send is not stored: the retry with the same key sends again", async () => {
+  const net = stubNet({ db: 500, tg: [500, 500, 200] });
+  const key = crypto.randomUUID();
+  expect((await send(lead(key))).status).toBe(502);
+  expect(net.keys.has(key)).toBe(false);
+  expect((await send(lead(key))).status).toBe(200);
+  expect(net.leadCalls).toHaveLength(3);
+});
+
+test("concurrent duplicates of a failing lead: one send, one alert, the duplicate gets 409", async () => {
+  const net = stubNet({ db: 500, tg: [500, 500] });
+  const key = crypto.randomUUID();
+  const both = await Promise.all([send(lead(key)), send(lead(key))]);
+  expect(both.map((r) => r.status).sort()).toEqual([409, 502]);
+  expect(net.dbInserts).toBe(1);
+  expect(net.leadCalls).toHaveLength(2); // one send and its one retry
+  expect(net.alerts).toEqual(["menface: lead LOST, database (500) and Telegram (500) failed"]);
+});
+
+test("key store down: the lead is still sent once, one alert without lead data", async () => {
+  const net = stubNet({ db: 201, tg: [], keysDown: { status: 503 } });
+  const r = await send(lead());
+  expect(r.status).toBe(200);
+  expect(net.dbInserts).toBe(1);
+  expect(net.leadCalls).toHaveLength(1);
+  expect(net.alerts).toEqual(["menface: duplicate check failed (503), lead sent without it"]);
+  noLeadData(net.alerts);
+});
+
+test("result not stored after a sent lead: alert, the visitor still gets success", async () => {
+  const net = stubNet({ db: 201, tg: [], keysDown: { status: 500, method: "PATCH" } });
+  const r = await send(lead());
+  expect(r.status).toBe(200);
+  expect(net.leadCalls).toHaveLength(1);
+  expect(net.alerts).toEqual(["menface: duplicate check could not store a sent lead (500), a repeat may send again"]);
 });

@@ -5,8 +5,11 @@ import { sendLead, type LeadData } from "@/lib/telegram";
 import { sendLeadEvent } from "@/lib/meta-capi";
 import { saveLead, hashIp } from "@/lib/db";
 import { alert, failReason } from "@/lib/alert";
+import { once, type Outcome } from "@/lib/idempotency";
 
 const LeadSchema = z.object({
+  // Made once per form view (components/ApplyForm.tsx): a repeat of it is answered, not sent again.
+  idempotencyKey: z.uuid(),
   name: z.string().trim().min(1).max(200),
   contact: z.string().trim().min(1).max(200),
   consent: z.boolean().refine((v) => v === true, "Consent required"),
@@ -75,6 +78,10 @@ export async function POST(req: NextRequest) {
 
   const parsed = LeadSchema.safeParse(raw);
   if (!parsed.success) {
+    // "key": the client shows "reload the page" (a form without a valid key cannot be sent).
+    if (parsed.error.issues.some((i) => i.path[0] === "idempotencyKey")) {
+      return NextResponse.json({ ok: false, error: "key" }, { status: 400 });
+    }
     const firstIssue = parsed.error.issues[0];
     const msg = firstIssue?.message ?? "Validation error";
     return NextResponse.json({ ok: false, error: msg }, { status: 400 });
@@ -86,12 +93,14 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: true });
   }
 
+  const { status, body } = await once(d.idempotencyKey, () => deliver(d, ip, req));
+  return NextResponse.json(body, { status });
+}
+
+async function deliver(d: z.infer<typeof LeadSchema>, ip: string, req: NextRequest): Promise<Outcome> {
   if (!rateLimit(ip)) {
     await alert("rate limit hit on /api/lead (leads)", "rate-limit");
-    return NextResponse.json(
-      { ok: false, error: "Too many leads. Try later." },
-      { status: 429 },
-    );
+    return { status: 429, body: { ok: false, error: "Too many leads. Try later." } };
   }
 
   const leadData: LeadData = {
@@ -119,7 +128,7 @@ export async function POST(req: NextRequest) {
 
   if (dbError && tgError) {
     await alert(`lead LOST, database (${failReason(dbError)}) and Telegram (${failReason(tgError)}) failed`);
-    return NextResponse.json({ ok: false, error: "Delivery failed. Try later." }, { status: 502 });
+    return { status: 502, body: { ok: false, error: "Delivery failed. Try later." } };
   }
   if (tgError) await alert(`lead saved, Telegram notify failed (${failReason(tgError)})`);
   if (dbError) await alert(`lead NOT saved in database (${failReason(dbError)}), Telegram notify sent`);
@@ -143,7 +152,7 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  return NextResponse.json({ ok: true });
+  return { status: 200, body: { ok: true } };
 }
 
 export async function GET() {

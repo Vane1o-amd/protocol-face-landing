@@ -11,6 +11,14 @@ import { CTA_TURNAROUND } from "@/components/cta-strings";
 type FieldErrors = Record<string, string>;
 type Issues = { field?: string; message: string }[];
 
+// Server errors are English API text; the visitor gets Russian copy.
+function sendErrorText(status: number, error: string | undefined): string {
+  if (status === 429) return "Слишком много заявок. Попробуй позже.";
+  if (status === 409) return "Заявка уже отправляется. Подожди минуту и попробуй ещё раз.";
+  if (status === 400 && error === "key") return "Форма устарела. Обнови страницу и отправь заявку ещё раз.";
+  return "Ошибка отправки. Попробуй позже.";
+}
+
 export default function ApplyForm() {
   const nameId = useId();
   const contactId = useId();
@@ -24,6 +32,9 @@ export default function ApplyForm() {
   const nameRef = useRef<HTMLInputElement>(null);
   const contactRef = useRef<HTMLInputElement>(null);
   const consentRef = useRef<HTMLInputElement>(null);
+  // Idempotency key (and Meta eventId) of the last request this form view sent: a retry of the
+  // same request reuses them, so the server answers it instead of sending a second lead.
+  const lastRequest = useRef<{ text: string; key: string; eventId: string } | null>(null);
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -70,27 +81,28 @@ export default function ApplyForm() {
 
     // eventId is what lets the server send the lead to Meta (CAPI): only after a marketing yes on the banner.
     const marketing = consentGranted();
-    const eventId = marketing ? crypto.randomUUID() : undefined;
     const { fbclid, fbclidAt } = readFbclid();
     const fbp = readFbp();
 
     try {
+      const text = JSON.stringify({ name, contact, consent, marketing, fbclid, fbclidAt, fbp });
+      if (lastRequest.current?.text !== text) {
+        lastRequest.current = { text, key: crypto.randomUUID(), eventId: crypto.randomUUID() };
+      }
+      const { key: idempotencyKey } = lastRequest.current;
+      const eventId = marketing ? lastRequest.current.eventId : undefined;
+
       const res = await fetch("/api/lead", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, contact, consent, eventId, fbclid, fbclidAt, fbp }),
+        body: JSON.stringify({ idempotencyKey, name, contact, consent, eventId, fbclid, fbclidAt, fbp }),
       });
 
-      const body = res.ok ? ((await res.json()) as { ok?: boolean }) : null;
+      const body = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
 
-      if (!body?.ok) {
-        // Server errors are English API text; the visitor gets Russian copy.
+      if (!res.ok || !body?.ok) {
         setStatus("error");
-        setMessage(
-          res.status === 429
-            ? "Слишком много заявок. Попробуй позже."
-            : "Ошибка отправки. Попробуй позже.",
-        );
+        setMessage(sendErrorText(res.status, body?.error));
         return;
       }
 
@@ -98,6 +110,7 @@ export default function ApplyForm() {
         trackLead(eventId);
       }
 
+      lastRequest.current = null;
       form.reset();
       router.push("/success");
     } catch {
