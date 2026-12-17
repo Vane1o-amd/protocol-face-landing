@@ -5,6 +5,10 @@ const WINDOW_MS = 15 * 60 * 1000;
 const cheap = new Map<string, number[]>();
 const lead = new Map<string, number[]>();
 
+function recent(map: Map<string, number[]>, key: string, now: number): number[] {
+  return (map.get(key) ?? []).filter((t) => now - t < WINDOW_MS);
+}
+
 function hit(map: Map<string, number[]>, key: string, max: number): boolean {
   const now = Date.now();
   // Lightweight sweep: once the map grows past 500 keys, drop entries whose
@@ -14,7 +18,7 @@ function hit(map: Map<string, number[]>, key: string, max: number): boolean {
       if (arr.every((t) => now - t >= WINDOW_MS)) map.delete(k);
     }
   }
-  const arr = (map.get(key) ?? []).filter((t) => now - t < WINDOW_MS);
+  const arr = recent(map, key, now);
   if (arr.length >= max) return false;
   arr.push(now);
   map.set(key, arr);
@@ -27,4 +31,10 @@ export function rateLimitCheap(ip: string): boolean {
 
 export function rateLimit(ip: string): boolean {
   return hit(lead, ip, LEAD_MAX);
+}
+
+// Unlike rateLimit(), records nothing: /api/lead asks this before claiming the idempotency key,
+// and only an actual delivery counts against the limit.
+export function leadLimitReached(ip: string): boolean {
+  return recent(lead, ip, Date.now()).length >= LEAD_MAX;
 }

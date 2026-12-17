@@ -37,6 +37,11 @@
 - A concurrent duplicate never sends: it gets the first run's answer (200, or 502 if that run
   failed), or 409 if the first run is still going after 20 s. A run that crashed mid-send blocks
   its key for 5 min (`maxDuration` 120 s in the route).
+- An IP over the lead limit is refused (429) before its key is claimed, so a concurrent duplicate
+  gets 429 too, not 502; a repeat of a lead that was sent, or is being sent, still gets that lead's
+  answer. Only an actual delivery counts against the limit. Exception: when leads from one IP race
+  past the check together, the one over the limit is refused inside the send, and a duplicate
+  waiting on it gets 502 (the key row holds no status to tell a refusal from a failure).
 - Fails open: if `lead_keys` is unreachable or missing, the lead is still sent and Ivan gets
   `menface: duplicate check failed (…), lead sent without it` (hourly per instance).
 

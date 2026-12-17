@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { rateLimitCheap, rateLimit } from "@/lib/rateLimit";
+import { rateLimitCheap, rateLimit, leadLimitReached } from "@/lib/rateLimit";
 import { sendLead, type LeadData } from "@/lib/telegram";
 import { sendLeadEvent } from "@/lib/meta-capi";
 import { saveLead, hashIp } from "@/lib/db";
 import { alert, failReason } from "@/lib/alert";
-import { once, type Outcome } from "@/lib/idempotency";
+import { once, replay, SENT, type Outcome } from "@/lib/idempotency";
 
 // Worst case about 70 s when every call times out (key store 3 × 8 s, database 8 s, Telegram 2 × 8 s,
 // CAPI 8 s, alerts 2 × 5 s). Pinned under 5 minutes so lib/idempotency.ts can treat an unfinished
@@ -100,15 +100,25 @@ export async function POST(req: NextRequest) {
   }
 
   const d = parsed.data;
+  // Over the lead limit: refuse before the key is claimed. A refused run frees its key, and a
+  // concurrent duplicate would read that as a failed send (502); now both get 429. A repeat of a
+  // lead that was sent, or is being sent, still gets that lead's answer.
+  if (leadLimitReached(ip)) {
+    const { status, body } = (await replay(d.idempotencyKey)) ?? (await rateLimited());
+    return NextResponse.json(body, { status });
+  }
   const { status, body } = await once(d.idempotencyKey, () => deliver(d, ip, req));
   return NextResponse.json(body, { status });
 }
 
+async function rateLimited(): Promise<Outcome> {
+  await alert("rate limit hit on /api/lead (leads)", "rate-limit");
+  return { status: 429, body: { ok: false, error: "Too many leads. Try later." } };
+}
+
 async function deliver(d: z.infer<typeof LeadSchema>, ip: string, req: NextRequest): Promise<Outcome> {
-  if (!rateLimit(ip)) {
-    await alert("rate limit hit on /api/lead (leads)", "rate-limit");
-    return { status: 429, body: { ok: false, error: "Too many leads. Try later." } };
-  }
+  // Counts the lead; refuses only when concurrent leads from this IP passed the check above together.
+  if (!rateLimit(ip)) return rateLimited();
 
   const leadData: LeadData = {
     name: d.name,
@@ -159,7 +169,7 @@ async function deliver(d: z.infer<typeof LeadSchema>, ip: string, req: NextReque
     }
   }
 
-  return { status: 200, body: { ok: true } };
+  return SENT;
 }
 
 export async function GET() {

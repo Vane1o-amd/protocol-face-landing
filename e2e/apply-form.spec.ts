@@ -63,6 +63,19 @@ test("a rejected key asks to reload; a request still in progress asks to wait", 
   await expect(status).toHaveText("Заявка ещё отправляется. Попробуй ещё раз через несколько минут.");
 });
 
+test("a retry the server refuses as rate-limited says so; a retry of a sent lead shows success", async ({ page }) => {
+  const { sent, button, status } = await openForm(page, ["network down", [429, { ok: false }], "network down"]);
+  await button.click();
+  await expect(status).toHaveText("Сеть недоступна. Попробуй позже.");
+  await button.click();
+  await expect(status).toHaveText("Слишком много попыток. Попробуй ещё раз позже.");
+  await button.click();
+  await expect(status).toHaveText("Сеть недоступна. Попробуй позже.");
+  await button.click();
+  await page.waitForURL("**/success");
+  expect(new Set(sent.map((s) => s.idempotencyKey)).size).toBe(1);
+});
+
 test("lost answer (network down), then a retry: the same key, so the server answers instead of sending again", async ({ page }) => {
   const { sent, button, status } = await openForm(page, ["network down"]);
   await button.click();

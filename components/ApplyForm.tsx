@@ -13,7 +13,7 @@ type Issues = { field?: string; message: string }[];
 
 // Server errors are English API text; the visitor gets Russian copy.
 function sendErrorText(status: number, error: string | undefined): string {
-  if (status === 429) return "Слишком много заявок. Попробуй позже.";
+  if (status === 429) return "Слишком много попыток. Попробуй ещё раз позже.";
   if (status === 409) return "Заявка ещё отправляется. Попробуй ещё раз через несколько минут.";
   if (status === 400 && error === "key") return "Форма устарела. Обнови страницу и отправь заявку ещё раз.";
   return "Ошибка отправки. Попробуй позже.";
