@@ -216,6 +216,17 @@ test("no or bad idempotency key: 400 'key', nothing sent or stored", async () =>
   expect(net.keyCalls).toBe(0);
 });
 
+test("honeypot runs before the key check: a bot gets the silent fake success, nothing sent or stored", async () => {
+  const net = stubNet({ db: 201, tg: [] });
+  for (const key of [undefined, "not-a-uuid", crypto.randomUUID()]) {
+    const r = await send({ ...LEAD, company: "Bot Inc", idempotencyKey: key });
+    expect(r).toEqual({ status: 200, body: { ok: true } });
+  }
+  expect(net.leadCalls).toEqual([]);
+  expect(net.dbInserts).toBe(0);
+  expect(net.keyCalls).toBe(0);
+});
+
 test("repeat with the same key: one lead, one Telegram message, the first answer replayed", async () => {
   const net = stubNet({ db: 201, tg: [] });
   const key = crypto.randomUUID();

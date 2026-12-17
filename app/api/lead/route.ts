@@ -81,6 +81,13 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: false, error: "Invalid JSON" }, { status: 400 });
   }
 
+  // Honeypot first: a bot that fills the hidden field gets the silent fake success, whatever else
+  // it sent (no key, bad fields), so the answer never tells it which check caught it.
+  const company = (raw as { company?: unknown } | null)?.company;
+  if (typeof company === "string" && company.trim().length > 0) {
+    return NextResponse.json({ ok: true });
+  }
+
   const parsed = LeadSchema.safeParse(raw);
   if (!parsed.success) {
     // "key": the client shows "reload the page" (a form without a valid key cannot be sent).
@@ -93,11 +100,6 @@ export async function POST(req: NextRequest) {
   }
 
   const d = parsed.data;
-
-  if (d.company && d.company.trim().length > 0) {
-    return NextResponse.json({ ok: true });
-  }
-
   const { status, body } = await once(d.idempotencyKey, () => deliver(d, ip, req));
   return NextResponse.json(body, { status });
 }
