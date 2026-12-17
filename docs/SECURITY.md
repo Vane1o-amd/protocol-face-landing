@@ -31,17 +31,19 @@
 - The form sends a UUID key made once per form view (new when name, contact or consent change, or
   after a success); `/api/lead` answers a repeat of a key with the first answer instead of a second lead.
   Missing or malformed key = 400 `"key"` (the form asks to reload).
-- Keys live in Supabase `lead_keys` (`supabase/schema.sql`): key, created_at and a done flag, no
-  personal data, RLS on with no policies. A sent lead's key is replayed for 24 h, then deleted by
-  the next submit's sweep; a failed run deletes its row, so a retry sends again.
-- A concurrent duplicate never sends: it gets the first run's answer (200, or 502 if that run
-  failed), or 409 if the first run is still going after 20 s. A run that crashed mid-send blocks
-  its key for 5 min (`maxDuration` 120 s in the route).
-- An IP over the lead limit is refused (429) before its key is claimed, so a concurrent duplicate
-  gets 429 too, not 502; a repeat of a lead that was sent, or is being sent, still gets that lead's
-  answer. Only an actual delivery counts against the limit. Exception: when leads from one IP race
-  past the check together, the one over the limit is refused inside the send, and a duplicate
-  waiting on it gets 502 (the key row holds no status to tell a refusal from a failure).
+- Keys live in Supabase `lead_keys` (`supabase/schema.sql`): key, created_at and two outcome flags
+  (done = sent, refused = rate-limited), no personal data, RLS on with no policies. A sent lead's
+  key is replayed for 24 h, then deleted by the next submit's sweep; a failed run deletes its row,
+  so a retry sends again.
+- A concurrent duplicate never sends: it gets the first run's answer (200, 429 if that run was
+  refused, 502 if it failed), or 409 if the first run is still going after 20 s. A run that
+  crashed mid-send blocks its key for 5 min (`maxDuration` 120 s in the route).
+- An IP over the lead limit is refused (429) before its key is claimed, so it stores nothing; a
+  repeat of a lead that was sent, refused or is still being sent gets that lead's answer. Only an
+  actual delivery counts against the limit. Leads from one IP that race past that check together
+  are counted inside the send: the one over the limit marks its row refused, and a later retry of
+  that key takes the row over (an update that matches only while it is still refused, so one
+  retry wins).
 - Fails open: if `lead_keys` is unreachable or missing, the lead is still sent and Ivan gets
   `menface: duplicate check failed (…), lead sent without it` (hourly per instance).
 
