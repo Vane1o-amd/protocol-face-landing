@@ -42,6 +42,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // `tg` lists the lead bot's status per attempt; alerts always get 200. `keysDown` fails the
 // lead_keys table (all calls, or one HTTP method); otherwise it is a fake PostgREST table.
 type Net = { db: number; tg: number[]; keysDown?: { status: number; method?: string } };
+type KeyRow = { done: boolean; refused: boolean };
 
 function stubNet({ db, tg, keysDown }: Net) {
   const tgQueue = [...tg];
@@ -50,26 +51,33 @@ function stubNet({ db, tg, keysDown }: Net) {
     dbInserts: 0,
     keyCalls: 0,
     keyInserts: [] as unknown[],
-    keys: new Map<string, { done: boolean }>(),
+    keyPatches: [] as unknown[],
+    keys: new Map<string, KeyRow>(),
     alerts: [] as string[],
     errors: [] as string[],
   };
   const keyStore = (url: string, method: string, body: string): Response => {
     net.keyCalls++;
     if (keysDown && (!keysDown.method || keysDown.method === method)) return json({}, keysDown.status);
-    const key = new URL(url).searchParams.get("key")?.replace(/^eq\./, "");
+    const params = new URL(url).searchParams;
+    const key = params.get("key")?.replace(/^eq\./, "");
     if (method === "POST") {
       const row = JSON.parse(body) as { key: string };
       net.keyInserts.push(row);
       if (net.keys.has(row.key)) return json([], 201); // resolution=ignore-duplicates
-      net.keys.set(row.key, { done: false });
+      net.keys.set(row.key, { done: false, refused: false });
       return json([row], 201);
     }
-    if (method === "GET") {
-      const row = key ? net.keys.get(key) : undefined;
-      return json(row ? [{ done: row.done }] : []);
+    const row = key ? net.keys.get(key) : undefined;
+    if (method === "GET") return json(row ? [{ done: row.done, refused: row.refused }] : []);
+    if (method === "PATCH" && key) {
+      // An update filtered on refused=is.true matches only a refused row (return=representation).
+      if (!row || (params.get("refused") === "is.true" && !row.refused)) return json([]);
+      const patch = JSON.parse(body) as Partial<KeyRow>;
+      net.keyPatches.push(patch);
+      net.keys.set(key, { done: patch.done ?? row.done, refused: patch.refused ?? row.refused });
+      return json([net.keys.get(key)]);
     }
-    if (method === "PATCH" && key) net.keys.set(key, JSON.parse(body) as { done: boolean });
     if (method === "DELETE" && key) net.keys.delete(key); // without a key: the expiry sweep
     return noContent();
   };
@@ -176,6 +184,47 @@ test("concurrent duplicates of a rate-limited lead: both get 429, nothing sent o
   expect(both.map((r) => r.status)).toEqual([429, 429]);
   expect(net.leadCalls).toHaveLength(3);
   expect(net.keys.has(key)).toBe(false);
+});
+
+// Two different leads from one IP pass the limit check together (2 of 3 used); the second to count is
+// refused inside its send while a duplicate of it waits on its key. All three take the same number of
+// awaits to reach the count, so the first-sent lead (no key repeat) counts first and the keyed one is
+// refused; the real-stack run checks the same race against a real database.
+async function raceToTheLimit(ip: string, refusedKey: string) {
+  for (let i = 0; i < 2; i++) expect((await send(lead(), ip)).status).toBe(200);
+  return Promise.all([send(lead(), ip), send(lead(refusedKey), ip), send(lead(refusedKey), ip)]);
+}
+
+test("leads racing past the limit: a duplicate of the refused one gets its 429, not 502", async () => {
+  const net = stubNet({ db: 201, tg: [] });
+  const key = crypto.randomUUID();
+  const [sent, refused, duplicate] = await raceToTheLimit("10.0.2.6", key);
+  expect(sent.status).toBe(200);
+  expect(refused).toEqual({ status: 429, body: { ok: false, error: "Too many leads. Try later." } });
+  expect(duplicate).toEqual(refused);
+  expect(net.leadCalls).toHaveLength(3);
+});
+
+test("a refused lead's key is not stuck: its retry from an IP under the limit sends", async () => {
+  const net = stubNet({ db: 201, tg: [] });
+  const key = crypto.randomUUID();
+  await raceToTheLimit("10.0.2.7", key);
+  expect(await send(lead(key), "10.0.2.8")).toEqual({ status: 200, body: { ok: true } });
+  expect(net.leadCalls).toHaveLength(4);
+  expect(net.keys.get(key)).toEqual({ done: true, refused: false });
+  // The take-over restarts created_at, or the stale sweep could delete the row mid-send.
+  expect(net.keyPatches).toContainEqual({ refused: false, created_at: expect.any(String) });
+});
+
+test("taking over a refused key fails: the retry answers the stored 429 and never sends", async () => {
+  const net = stubNet({ db: 201, tg: [], keysDown: { status: 500, method: "PATCH" } });
+  const key = crypto.randomUUID();
+  net.keys.set(key, { done: false, refused: true });
+  expect(await send(lead(key))).toEqual({ status: 429, body: { ok: false, error: "Too many leads. Try later." } });
+  expect(net.leadCalls).toHaveLength(0);
+  expect(net.alerts).toEqual([
+    "menface: duplicate check could not take over a refused lead's key (500), its retry may wait 5 min",
+  ]);
 });
 
 test("a repeat of a lead still being sent waits for its success, though the lead reached the IP limit", async () => {
@@ -286,12 +335,13 @@ test("repeat with the same key: one lead, one Telegram message, the first answer
   expect(net.alerts).toEqual([]);
 });
 
-test("the stored record holds the key and a done flag only, no personal data", async () => {
+test("the stored record holds the key and its outcome flags only, no personal data", async () => {
   const net = stubNet({ db: 201, tg: [] });
   const key = crypto.randomUUID();
   await send(lead(key));
   expect(net.keyInserts).toEqual([{ key }]);
-  expect(net.keys.get(key)).toEqual({ done: true });
+  expect(net.keyPatches).toEqual([{ done: true }]);
+  expect(net.keys.get(key)).toEqual({ done: true, refused: false });
 });
 
 test("concurrent duplicates share one send", async () => {
