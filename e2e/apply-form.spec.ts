@@ -2,16 +2,17 @@ import { expect, test, type Page, type Route } from "@playwright/test";
 
 // Form idempotency on the client (security-doctrine G1). The test answers /api/lead itself:
 // no real lead is sent; each answer is [status, body] in order.
-type Answer = [number, Record<string, unknown>];
+type Answer = [number, Record<string, unknown>] | "network down";
 type Sent = { idempotencyKey?: string; eventId?: string; name?: string };
 
 async function openForm(page: Page, answers: Answer[], banner: "btn-decline" | "btn-allow" = "btn-decline") {
   const sent: Sent[] = [];
   await page.route("**/api/lead", async (route: Route) => {
     sent.push(route.request().postDataJSON());
-    const [status, json] = answers.shift() ?? [200, { ok: true }];
+    const answer = answers.shift() ?? [200, { ok: true }];
     await new Promise((r) => setTimeout(r, 500)); // a request in flight, long enough to click again
-    await route.fulfill({ status, json });
+    if (answer === "network down") await route.abort("internetdisconnected");
+    else await route.fulfill({ status: answer[0], json: answer[1] });
   });
   await page.goto("/");
   await page.locator(`.${banner}`).click();
@@ -59,5 +60,15 @@ test("a rejected key asks to reload; a request still in progress asks to wait", 
   await button.click();
   await expect(status).toHaveText("Форма устарела. Обнови страницу и отправь заявку ещё раз.");
   await button.click();
-  await expect(status).toHaveText("Заявка уже отправляется. Подожди минуту и попробуй ещё раз.");
+  await expect(status).toHaveText("Заявка ещё отправляется. Попробуй ещё раз через несколько минут.");
+});
+
+test("lost answer (network down), then a retry: the same key, so the server answers instead of sending again", async ({ page }) => {
+  const { sent, button, status } = await openForm(page, ["network down"]);
+  await button.click();
+  await expect(status).toHaveText("Сеть недоступна. Попробуй позже.");
+  await button.click();
+  await page.waitForURL("**/success");
+  expect(sent).toHaveLength(2);
+  expect(sent[1].idempotencyKey).toBe(sent[0].idempotencyKey);
 });

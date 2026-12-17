@@ -14,9 +14,21 @@ type Issues = { field?: string; message: string }[];
 // Server errors are English API text; the visitor gets Russian copy.
 function sendErrorText(status: number, error: string | undefined): string {
   if (status === 429) return "Слишком много заявок. Попробуй позже.";
-  if (status === 409) return "Заявка уже отправляется. Подожди минуту и попробуй ещё раз.";
+  if (status === 409) return "Заявка ещё отправляется. Попробуй ещё раз через несколько минут.";
   if (status === 400 && error === "key") return "Форма устарела. Обнови страницу и отправь заявку ещё раз.";
   return "Ошибка отправки. Попробуй позже.";
+}
+
+type RequestIds = { text: string; key: string; eventId: string };
+
+// Idempotency key and Meta eventId, made once per form view: a retry of the same request reuses
+// the last ones, so the server answers it instead of sending a second lead; a changed request
+// gets new ones. Null when the browser has no randomUUID (Safari before 15.4).
+function requestIds(last: RequestIds | null, request: Record<string, unknown>): RequestIds | null {
+  const text = JSON.stringify(request);
+  if (last?.text === text) return last;
+  if (typeof crypto.randomUUID !== "function") return null;
+  return { text, key: crypto.randomUUID(), eventId: crypto.randomUUID() };
 }
 
 export default function ApplyForm() {
@@ -32,9 +44,7 @@ export default function ApplyForm() {
   const nameRef = useRef<HTMLInputElement>(null);
   const contactRef = useRef<HTMLInputElement>(null);
   const consentRef = useRef<HTMLInputElement>(null);
-  // Idempotency key (and Meta eventId) of the last request this form view sent: a retry of the
-  // same request reuses them, so the server answers it instead of sending a second lead.
-  const lastRequest = useRef<{ text: string; key: string; eventId: string } | null>(null);
+  const lastRequest = useRef<RequestIds | null>(null);
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -83,15 +93,17 @@ export default function ApplyForm() {
     const marketing = consentGranted();
     const { fbclid, fbclidAt } = readFbclid();
     const fbp = readFbp();
+    const ids = requestIds(lastRequest.current, { name, contact, consent, marketing, fbclid, fbclidAt, fbp });
+    if (!ids) {
+      setStatus("error");
+      setMessage("Браузер устарел: обнови его или напиши на roman.derkach.business@gmail.com.");
+      return;
+    }
+    lastRequest.current = ids;
+    const idempotencyKey = ids.key;
+    const eventId = marketing ? ids.eventId : undefined;
 
     try {
-      const text = JSON.stringify({ name, contact, consent, marketing, fbclid, fbclidAt, fbp });
-      if (lastRequest.current?.text !== text) {
-        lastRequest.current = { text, key: crypto.randomUUID(), eventId: crypto.randomUUID() };
-      }
-      const { key: idempotencyKey } = lastRequest.current;
-      const eventId = marketing ? lastRequest.current.eventId : undefined;
-
       const res = await fetch("/api/lead", {
         method: "POST",
         headers: { "Content-Type": "application/json" },

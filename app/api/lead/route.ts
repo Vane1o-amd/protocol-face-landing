@@ -7,6 +7,10 @@ import { saveLead, hashIp } from "@/lib/db";
 import { alert, failReason } from "@/lib/alert";
 import { once, type Outcome } from "@/lib/idempotency";
 
+// Worst case about 40 s (key store, database 8 s, Telegram 2 × 8 s, alerts, CAPI); a duplicate waits
+// at most 20 s. Pinned so lib/idempotency.ts can treat a 5-minute-old unfinished key as crashed.
+export const maxDuration = 60;
+
 const LeadSchema = z.object({
   // Made once per form view (components/ApplyForm.tsx): a repeat of it is answered, not sent again.
   idempotencyKey: z.uuid(),

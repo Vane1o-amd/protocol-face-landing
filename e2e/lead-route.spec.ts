@@ -264,14 +264,32 @@ test("a failed send is not stored: the retry with the same key sends again", asy
   expect(net.leadCalls).toHaveLength(3);
 });
 
-test("concurrent duplicates of a failing lead: one send, one alert, the duplicate gets 409", async () => {
+test("concurrent duplicates of a failing lead: one send, one alert, both get the failure", async () => {
   const net = stubNet({ db: 500, tg: [500, 500] });
   const key = crypto.randomUUID();
   const both = await Promise.all([send(lead(key)), send(lead(key))]);
-  expect(both.map((r) => r.status).sort()).toEqual([409, 502]);
+  expect(both.map((r) => r.status)).toEqual([502, 502]);
   expect(net.dbInserts).toBe(1);
   expect(net.leadCalls).toHaveLength(2); // one send and its one retry
   expect(net.alerts).toEqual(["menface: lead LOST, database (500) and Telegram (500) failed"]);
+});
+
+test("a key-store read error while a duplicate waits never sends a second lead", async () => {
+  const net = stubNet({ db: 201, tg: [], keysDown: { status: 503, method: "GET" } });
+  const key = crypto.randomUUID();
+  const both = await Promise.all([send(lead(key)), send(lead(key))]);
+  expect(net.leadCalls).toHaveLength(1);
+  expect(net.dbInserts).toBe(1);
+  expect(both.map((r) => r.status)).toContain(200);
+});
+
+test("a failed expiry sweep does not skip the duplicate check", async () => {
+  const net = stubNet({ db: 201, tg: [], keysDown: { status: 503, method: "DELETE" } });
+  const key = crypto.randomUUID();
+  await send(lead(key));
+  await send(lead(key));
+  expect(net.leadCalls).toHaveLength(1);
+  expect(net.alerts).toEqual([]);
 });
 
 test("key store down: the lead is still sent once, one alert without lead data", async () => {
